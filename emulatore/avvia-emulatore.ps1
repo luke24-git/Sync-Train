@@ -8,12 +8,26 @@ avvio scarica quello che manca: platform-tools, l'emulatore e un'immagine di And
 Poi crea il telefono virtuale "Sync-Train", lo avvia, installa l'app e copia i file di
 esempio nella cartella Download/sync-train-esempi del telefono virtuale.
 L'emulatore si apre in una finestra normale di Windows (barra del titolo, riduci a icona e X per
-spegnerlo), con metà dei processori del PC (fino a 6) e la scheda video dedicata.
+spegnerlo), con metà dei processori del PC (fino a 6) e la scheda video dedicata: alto quanto lo schermo,
+attaccato al bordo sinistro, e VS Code (se è aperto) nel resto a destra.
+La barra con i tasti del telefono (accensione, volume, indietro, home...) resta nascosta: la mostra il
+pulsante "Tasti", che compare nella barra del titolo dell'emulatore quando ci passi col mouse (un clic la
+mostra, un altro la nasconde).
 Le volte successive riusa tutto e parte molto più in fretta.
+
+Se il PC si blocca con l'emulatore acceso (e va spento col tasto): emulatore\ripara-blocchi.ps1.
 
 .PARAMETER Apk
 APK da installare. Se non lo indichi usa quello compilato in app\build\outputs\apk\debug,
 se c'è, altrimenti scarica l'ultima release da GitHub.
+
+.PARAMETER LasciaFinestre
+Non sposta le finestre: di solito l'emulatore va sul bordo sinistro dello schermo, alto quanto lo schermo,
+e VS Code (se è aperto) nel resto a destra.
+
+.PARAMETER GpuSoftware
+L'emulatore disegna con il processore invece che con la scheda video (più lento). Da usare solo se il PC
+si blocca ancora con l'emulatore acceso dopo emulatore\ripara-blocchi.ps1.
 
 .PARAMETER Azzera
 Riparte da un telefono virtuale pulito: cancella app e dati dell'emulatore.
@@ -36,6 +50,8 @@ Cartella dell'Android SDK da usare. Di solito non serve: lo script la trova da s
 [CmdletBinding()]
 param(
     [string]$Apk,
+    [switch]$LasciaFinestre,
+    [switch]$GpuSoftware,
     [switch]$Azzera,
     [switch]$Elimina,
     [switch]$Verifica,
@@ -319,37 +335,189 @@ function Set-FinestraEmulatore([string]$SdkDir) {
     return $cambiato
 }
 
-# La cornice dell'emulatore ha la barra del titolo ma non i pulsanti: aggiunge quelli di Windows
-# (riduci a icona e X, che spegne l'emulatore come la X della sua barra laterale). Va rifatto a ogni avvio.
-function Add-PulsantiFinestra {
-    if (-not ('FinestraEmulatore' -as [type])) {
+# --- Finestra dell'emulatore ---------------------------------------------------------------------------
+# Funzioni di Windows per spostare le finestre. Lo script lavora in pixel veri ("DPI aware"): così le misure
+# sono quelle dello schermo anche con il ridimensionamento di Windows (125%, 150%...).
+function Initialize-Finestre {
+    if (-not ('Finestre' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
-public static class FinestraEmulatore {
+public static class Finestre {
+    [StructLayout(LayoutKind.Sequential)] public struct Rett { public int Sinistra, Alto, Destra, Basso; }
+    public delegate bool Visita(IntPtr finestra, IntPtr dato);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool EnumWindows(Visita visita, IntPtr dato);
+    [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr finestra, out int processo);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr finestra);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr finestra);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr finestra);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr finestra, int comando);
+    [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr finestra);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr finestra, System.Text.StringBuilder testo, int massimo);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr finestra, out Rett r);
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr finestra, int indice);
     [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr finestra, int indice, int valore);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr finestra, IntPtr dopo, int x, int y, int l, int a, uint opzioni);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr finestra, int attributo, out Rett r, int dimensione);
+    public static List<IntPtr> DelProcesso(int processo) {
+        var elenco = new List<IntPtr>();
+        EnumWindows((f, d) => { int p; GetWindowThreadProcessId(f, out p); if (p == processo && IsWindowVisible(f)) elenco.Add(f); return true; }, IntPtr.Zero);
+        return elenco;
+    }
+    public static string Titolo(IntPtr finestra) {
+        var testo = new System.Text.StringBuilder(GetWindowTextLength(finestra) + 1);
+        GetWindowText(finestra, testo, testo.Capacity);
+        return testo.ToString();
+    }
+    // Bordi visibili: Windows 10 e 11 aggiungono intorno alle finestre qualche pixel di bordo invisibile
+    public static Rett Visibile(IntPtr finestra) {
+        Rett r;
+        if (DwmGetWindowAttribute(finestra, 9, out r, Marshal.SizeOf(typeof(Rett))) != 0) GetWindowRect(finestra, out r);
+        return r;
+    }
+    public static Rett Esterno(IntPtr finestra) { Rett r; GetWindowRect(finestra, out r); return r; }
 }
 '@
     }
+    [void][Finestre]::SetProcessDPIAware()
+    Add-Type -AssemblyName System.Windows.Forms
+}
+
+# Area dello schermo principale senza la barra delle applicazioni, in pixel veri
+function Get-AreaSchermo {
+    Initialize-Finestre
+    return [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+}
+
+# Ridimensionamento di Windows (1 = 100%, 1,25 = 125%...)
+function Get-FattoreSchermo {
+    $dpi = (Get-ItemProperty 'HKCU:\Control Panel\Desktop\WindowMetrics' -Name AppliedDPI -ErrorAction SilentlyContinue).AppliedDPI
+    if (-not $dpi) { $dpi = 96 }
+    return $dpi / 96
+}
+
+# Zoom e posizione all'avvio (emulator-user.ini, che l'emulatore legge quando parte): il telefono alto quanto
+# lo schermo (senza la barra delle applicazioni), attaccato al bordo sinistro. Lo zoom automatico dell'emulatore
+# non conta la barra del titolo né il ridimensionamento di Windows, e il fondo del telefono finiva sotto la
+# barra delle applicazioni. Qui zoom e posizione sono in punti (pixel diviso il ridimensionamento di Windows),
+# come li vuole l'emulatore; a emulatore acceso Set-FinestraEmulatoreDisposta sistema gli ultimi pixel.
+function Set-PosizioneFinestra([int]$LarghezzaTelefono, [int]$AltezzaTelefono) {
+    $area = Get-AreaSchermo
+    $fattore = Get-FattoreSchermo
+    $barraTitolo = 30
+    $scala = ($area.Height / $fattore - $barraTitolo) / $AltezzaTelefono
+    $x = [int]($area.X / $fattore)
+    $y = [int]($area.Y / $fattore)
+    $valori = [ordered]@{
+        'window.x'     = "$x"
+        'window.y'     = "$y"
+        'window.scale' = $scala.ToString('0.000000', [Globalization.CultureInfo]::InvariantCulture)
+    }
+    $file = Join-Path $DirAvd 'emulator-user.ini'
+    $righe = @()
+    if (Test-Path $file) { $righe = @(Get-Content -LiteralPath $file | Where-Object { ($_ -split '=')[0].Trim() -notin $valori.Keys }) }
+    $righe = @($valori.Keys | ForEach-Object { "$_ = $($valori[$_])" }) + $righe
+    [IO.File]::WriteAllText($file, (($righe -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))
+}
+
+# Finestra principale dell'emulatore (aspetta che compaia, fino a 15 secondi)
+function Get-FinestraEmulatore {
+    Initialize-Finestre
+    for ($i = 0; $i -lt 30; $i++) {
+        foreach ($p in @(Get-ProcessiEmulatore | Where-Object { $_.Name -like 'qemu-system-*' })) {
+            $finestra = (Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue).MainWindowHandle
+            if ($finestra -and $finestra -ne [IntPtr]::Zero) { return $finestra }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    return [IntPtr]::Zero
+}
+
+# Finestra di VS Code da mettere a destra: quella con questo progetto aperto, altrimenti la prima
+function Get-FinestraVSCode {
+    $progetto = Split-Path -Leaf $Radice
+    $finestre = @(foreach ($p in @(Get-Process Code -ErrorAction SilentlyContinue)) {
+        foreach ($f in [Finestre]::DelProcesso($p.Id)) {
+            $titolo = [Finestre]::Titolo($f)
+            if ($titolo -like '*Visual Studio Code*') { [pscustomobject]@{ Finestra = $f; Titolo = $titolo } }
+        }
+    })
+    $scelta = $finestre | Where-Object { $_.Titolo -like "*$progetto*" } | Select-Object -First 1
+    if (-not $scelta) { $scelta = $finestre | Select-Object -First 1 }
+    if ($scelta) { return $scelta.Finestra }
+    return [IntPtr]::Zero
+}
+
+# Sposta e ridimensiona una finestra perché il suo bordo visibile occupi il rettangolo indicato (pixel veri)
+function Move-Finestra([IntPtr]$Finestra, [int]$Sinistra, [int]$Alto, [int]$Destra, [int]$Basso) {
+    $SWP_NOZORDER_NOACTIVATE = 0x0014
+    if ([Finestre]::IsZoomed($Finestra) -or [Finestre]::IsIconic($Finestra)) { [void][Finestre]::ShowWindow($Finestra, 9) }
+    $esterno = [Finestre]::Esterno($Finestra)
+    $visibile = [Finestre]::Visibile($Finestra)
+    $x = $Sinistra - ($visibile.Sinistra - $esterno.Sinistra)
+    $y = $Alto - ($visibile.Alto - $esterno.Alto)
+    $larghezza = ($Destra - $Sinistra) + ($visibile.Sinistra - $esterno.Sinistra) + ($esterno.Destra - $visibile.Destra)
+    $altezza = ($Basso - $Alto) + ($visibile.Alto - $esterno.Alto) + ($esterno.Basso - $visibile.Basso)
+    [void][Finestre]::SetWindowPos($Finestra, [IntPtr]::Zero, $x, $y, $larghezza, $altezza, $SWP_NOZORDER_NOACTIVATE)
+}
+
+# Sistema la finestra dell'emulatore, a ogni avvio dello script:
+# - aggiunge i pulsanti di Windows (riduci a icona e X, che spegne l'emulatore): la cornice dell'emulatore ha
+#   la barra del titolo ma non i pulsanti;
+# - fa partire barra-laterale.ps1, che tiene nascosta la barra laterale dell'emulatore (i tasti del telefono)
+#   e la mostra con il pulsante "Tasti" nella barra del titolo;
+# - se $Disponi: l'emulatore alto quanto lo schermo, attaccato al bordo sinistro, e VS Code in tutto il resto
+#   a destra. La finestra si ridimensiona trascinandone i bordi (l'emulatore tiene le proporzioni del telefono).
+function Set-FinestraEmulatoreDisposta([bool]$Disponi) {
+    $finestra = Get-FinestraEmulatore
+    if ($finestra -eq [IntPtr]::Zero) { return }
     $GWL_STYLE = -16
     $WS_SYSMENU = 0x00080000
     $WS_MINIMIZEBOX = 0x00020000
-    # SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED: ridisegna solo la cornice
-    $SWP_CORNICE = 0x0027
-    for ($i = 0; $i -lt 20; $i++) {
-        foreach ($p in @(Get-ProcessiEmulatore | Where-Object { $_.Name -like 'qemu-system-*' })) {
-            $finestra = (Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue).MainWindowHandle
-            if (-not $finestra -or $finestra -eq [IntPtr]::Zero) { continue }
-            $stile = [FinestraEmulatore]::GetWindowLong($finestra, $GWL_STYLE)
-            if (($stile -band $WS_SYSMENU) -eq 0) {
-                [void][FinestraEmulatore]::SetWindowLong($finestra, $GWL_STYLE, ($stile -bor $WS_SYSMENU -bor $WS_MINIMIZEBOX))
-                [void][FinestraEmulatore]::SetWindowPos($finestra, [IntPtr]::Zero, 0, 0, 0, 0, $SWP_CORNICE)
-            }
-            return
+    $stile = [Finestre]::GetWindowLong($finestra, $GWL_STYLE)
+    if (($stile -band $WS_SYSMENU) -eq 0) {
+        [void][Finestre]::SetWindowLong($finestra, $GWL_STYLE, ($stile -bor $WS_SYSMENU -bor $WS_MINIMIZEBOX))
+        # NOSIZE, NOMOVE, NOZORDER, NOACTIVATE e FRAMECHANGED: ridisegna solo la cornice, con i pulsanti
+        [void][Finestre]::SetWindowPos($finestra, [IntPtr]::Zero, 0, 0, 0, 0, 0x0037)
+    }
+    # Un solo aiutante per emulatore: se c'è già, barra-laterale.ps1 esce da solo
+    $aiutante = Join-Path $PSScriptRoot 'barra-laterale.ps1'
+    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$aiutante`"", '-Porta', "$Porta")
+    if (-not $Disponi) { return }
+
+    $area = Get-AreaSchermo
+    if ([Finestre]::IsIconic($finestra)) { [void][Finestre]::ShowWindow($finestra, 9) }
+    # Altezza esatta dello schermo: l'emulatore adatta da solo la larghezza alle proporzioni del telefono
+    $visibile = [Finestre]::Visibile($finestra)
+    if ([Math]::Abs(($visibile.Basso - $visibile.Alto) - $area.Height) -gt 2) {
+        $esterno = [Finestre]::Esterno($finestra)
+        $altezza = ($esterno.Basso - $esterno.Alto) + ($area.Height - ($visibile.Basso - $visibile.Alto))
+        $larghezza = [int](($esterno.Destra - $esterno.Sinistra) * $area.Height / ($visibile.Basso - $visibile.Alto))
+        [void][Finestre]::SetWindowPos($finestra, [IntPtr]::Zero, $esterno.Sinistra, $esterno.Alto, $larghezza, $altezza, 0x0014)
+        # aspetta che l'emulatore abbia sistemato le proporzioni
+        $prima = ''
+        for ($i = 0; $i -lt 10; $i++) {
+            Start-Sleep -Milliseconds 200
+            $r = [Finestre]::Esterno($finestra)
+            $ora = "$($r.Sinistra),$($r.Alto),$($r.Destra),$($r.Basso)"
+            if ($ora -eq $prima) { break }
+            $prima = $ora
         }
-        Start-Sleep -Milliseconds 500
+    }
+    # In alto a sinistra (NOSIZE, NOZORDER, NOACTIVATE)
+    $visibile = [Finestre]::Visibile($finestra)
+    $esterno = [Finestre]::Esterno($finestra)
+    $x = $esterno.Sinistra + ($area.X - $visibile.Sinistra)
+    $y = $esterno.Alto + ($area.Y - $visibile.Alto)
+    [void][Finestre]::SetWindowPos($finestra, [IntPtr]::Zero, $x, $y, 0, 0, 0x0015)
+
+    $vscode = Get-FinestraVSCode
+    if ($vscode -ne [IntPtr]::Zero) {
+        $limite = [Finestre]::Visibile($finestra).Destra
+        if ($area.Right - $limite -gt 400) { Move-Finestra $vscode $limite $area.Y $area.Right $area.Bottom }
     }
 }
 
@@ -361,6 +529,8 @@ function Start-Emulatore([bool]$Pulito, [bool]$Italiano, [string]$Registro) {
     $argomenti = "-avd $NomeAvd -port $Porta -no-boot-anim -no-snapshot"
     if ($Pulito) { $argomenti += ' -wipe-data' }
     if ($Italiano) { $argomenti += ' -change-locale it-IT' }
+    # disegno col processore (ANGLE + SwiftShader): nessun driver della scheda video coinvolto
+    if ($GpuSoftware) { $argomenti += ' -gpu swangle' }
     # cmd scrive il registro; Start-Process (ShellExecute) non passa all'emulatore gli handle di
     # questa finestra, così l'emulatore non la tiene legata a sé
     $comando = "/c `"`"$script:EmulatorExe`" $argomenti > `"$Registro`" 2>&1`""
@@ -518,6 +688,14 @@ if ($accel -notmatch '(?m)^\s*0\s*$') {
         "virtualizzazione (Intel VT-x o AMD-V/SVM) nelle impostazioni del BIOS.")
 }
 Write-Nota (($accel -split "`n" | Where-Object { $_ -match 'usable|utilizzabile|installed' }) -join ' ')
+# AEHD (driver di Google, dismesso) sui processori Intel di 12a-14a generazione può bloccare tutto il PC
+if ($accel -match 'AEHD' -and $accel -notmatch 'WHPX') {
+    Write-Host ''
+    Write-Host '   ATTENZIONE: l''emulatore usa AEHD, che può bloccare il PC (spegnimento col tasto).' -ForegroundColor Yellow
+    Write-Host '   Passa a WHPX con: powershell -ExecutionPolicy Bypass -File emulatore\ripara-blocchi.ps1' -ForegroundColor Yellow
+    Write-Host '   (chiede i permessi di amministratore, poi va riavviato il PC)' -ForegroundColor Yellow
+    Write-Host ''
+}
 
 Write-Passo "Telefono virtuale $NomeAvd"
 $ricrea = -not (Test-Path $IniAvd) -or -not (Test-Path (Join-Path $DirAvd 'config.ini'))
@@ -569,12 +747,14 @@ if (Wait-StatoStabile) {
     $env:ANDROID_AVD_HOME = $CartellaAvd
     # L'italiano si può impostare solo sulle immagini senza Google Play (servono i permessi di root)
     $italiano = ($ricrea -or $Azzera.IsPresent) -and -not $immagine.PlayStore
+    if (-not $LasciaFinestre) { Set-PosizioneFinestra 1080 2400 }
     Start-Emulatore $Azzera.IsPresent $italiano $Registro
     Write-Nota 'La prima volta ci vogliono un paio di minuti; poi molto meno.'
     Wait-Avvio $italiano $Registro
 }
-Invoke-Adb shell input keyevent 82 | Out-Null
-Add-PulsantiFinestra
+# sblocca lo schermo (il tasto Menu, keyevent 82, apriva anche il menu delle app)
+Invoke-Adb shell wm dismiss-keyguard | Out-Null
+Set-FinestraEmulatoreDisposta (-not $LasciaFinestre)
 
 Write-Passo 'Installo Sync-Train'
 $percorsoApk = Get-Apk
@@ -607,4 +787,4 @@ Write-Host '  3. In "Dove scrivere" scegli "Samsung Health e Health Connect", in
 Write-Host '     premi Tutto, poi Salva e Sincronizza. Il registro mostra cosa è stato copiato.'
 Write-Host ''
 Write-Host 'Puoi chiudere questa finestra: l''emulatore resta acceso. Per spegnerlo premi la X della sua finestra.'
-Write-Host 'Altre opzioni: -Azzera (telefono pulito), -Elimina (toglie il telefono virtuale).'
+Write-Host 'Altre opzioni: -Azzera (telefono pulito), -Elimina (toglie il telefono virtuale), -LasciaFinestre, -GpuSoftware.'
