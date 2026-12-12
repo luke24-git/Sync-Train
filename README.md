@@ -303,6 +303,20 @@ salute**) → **Visualizza i dati dell'app** → icona del cestino in alto (**En
 «rimuovi tutte le autorizzazioni». Poi controlla Samsung Health: nella prova ha tolto da solo gli
 allenamenti; se sono rimasti lì, cancellali da Samsung Health.
 
+## Provare l'app nell'emulatore
+
+Da PowerShell, nella cartella del progetto:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File emulatore\avvia-emulatore.ps1
+```
+
+Crea un telefono virtuale, installa l'app e copia i file di esempio. La barra con i tasti del telefono compare
+con il pulsante «Tasti» nella barra del titolo dell'emulatore.
+Se il PC si blocca con l'emulatore acceso, lancia `powershell -ExecutionPolicy Bypass -File emulatore\ripara-blocchi.ps1`
+e riavvia il PC: l'emulatore passa da AEHD a WHPX (la Piattaforma hypervisor di Windows). Lo script dell'emulatore
+lo propone da solo quando serve.
+
 ## Compilare l'app
 
 Apri la cartella con Android Studio e premi ▶ Run. Da terminale, nella cartella del progetto:

@@ -679,10 +679,40 @@ if ($mancanti.Count -gt 0) {
     if (-not $immagine) { Stop-Script 'l''immagine di sistema non risulta installata.' }
 }
 
+# Passa l'emulatore a WHPX (Piattaforma hypervisor di Windows) con ripara-blocchi.ps1, se l'utente vuole:
+# chiede i permessi di amministratore, poi va riavviato il PC. Restituisce $false se l'utente dice di no.
+function Invoke-RiparaBlocchi([string]$Motivo) {
+    Write-Host ''
+    Write-Host "   $Motivo" -ForegroundColor Yellow
+    $r = Read-Host '   Passo a WHPX adesso? Windows chiede i permessi di amministratore, poi va riavviato il PC [S/n]'
+    if ($r -and $r.Trim().ToLower() -notin @('s', 'si', 'sì', 'y', 'yes')) { return $false }
+    if (Get-ProcessiEmulatore) {
+        Write-Nota 'Spengo l''emulatore...'
+        Stop-Emulatore
+    }
+    $ripara = Join-Path $PSScriptRoot 'ripara-blocchi.ps1'
+    try {
+        Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$ripara`"")
+    } catch {
+        Write-Avviso 'permessi di amministratore non concessi: non ho cambiato niente.'
+        return $false
+    }
+    $r = Read-Host "`n   Riavvio il PC adesso? Dopo il riavvio rilancia questo script [S/n]"
+    if (-not $r -or $r.Trim().ToLower() -in @('s', 'si', 'sì', 'y', 'yes')) {
+        shutdown.exe /r /t 15 /c "Riavvio per attivare la Piattaforma hypervisor di Windows (emulatore)"
+        Write-Host '   Il PC si riavvia tra 15 secondi (per annullare: shutdown /a).' -ForegroundColor Green
+    } else {
+        Write-Host '   Riavvia il PC quando puoi, poi rilancia questo script.' -ForegroundColor Green
+    }
+    exit 0
+}
+
 Write-Passo 'Controllo l''accelerazione hardware'
 $accel = Invoke-Programma $script:EmulatorExe @('-accel-check')
 if ($accel -notmatch '(?m)^\s*0\s*$') {
     Write-Host $accel
+    [void](Invoke-RiparaBlocchi 'L''emulatore ha bisogno della virtualizzazione: la dà la Piattaforma hypervisor di Windows (WHPX).')
     Stop-Script ("l'emulatore ha bisogno della virtualizzazione. Apri 'Attiva o disattiva funzionalità " +
         "di Windows', attiva 'Piattaforma hypervisor Windows' e riavvia il PC. Se non basta, attiva la " +
         "virtualizzazione (Intel VT-x o AMD-V/SVM) nelle impostazioni del BIOS.")
@@ -690,11 +720,9 @@ if ($accel -notmatch '(?m)^\s*0\s*$') {
 Write-Nota (($accel -split "`n" | Where-Object { $_ -match 'usable|utilizzabile|installed' }) -join ' ')
 # AEHD (driver di Google, dismesso) sui processori Intel di 12a-14a generazione può bloccare tutto il PC
 if ($accel -match 'AEHD' -and $accel -notmatch 'WHPX') {
-    Write-Host ''
-    Write-Host '   ATTENZIONE: l''emulatore usa AEHD, che può bloccare il PC (spegnimento col tasto).' -ForegroundColor Yellow
-    Write-Host '   Passa a WHPX con: powershell -ExecutionPolicy Bypass -File emulatore\ripara-blocchi.ps1' -ForegroundColor Yellow
-    Write-Host '   (chiede i permessi di amministratore, poi va riavviato il PC)' -ForegroundColor Yellow
-    Write-Host ''
+    if (-not (Invoke-RiparaBlocchi 'L''emulatore usa AEHD, un driver di Google dismesso che può bloccare il PC (spegnimento col tasto).')) {
+        Write-Avviso 'continuo con AEHD. Se il PC si blocca: emulatore\ripara-blocchi.ps1'
+    }
 }
 
 Write-Passo "Telefono virtuale $NomeAvd"
